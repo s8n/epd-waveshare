@@ -186,16 +186,21 @@ impl BorderWaveForm {
     }
 }
 
+/// The mode the panel enters on [`Epd2in13::sleep`](super::Epd2in13::sleep),
+/// written to the deep sleep register (0x10).
+///
+/// Both deep sleep modes are left solely by a hardware reset, so a board that
+/// does not wire up RST can only use `Normal`.
 #[allow(dead_code)]
 #[derive(Copy, Clone)]
 pub enum DeepSleepMode {
-    // Sleeps and keeps access to RAM and controller
+    /// Sleeps and keeps access to RAM and controller
     Normal = 0x00,
 
-    // Sleeps without access to RAM/controller but keeps RAM content
+    /// Sleeps without access to RAM/controller but keeps RAM content
     Mode1 = 0x01,
 
-    // Same as MODE_1 but RAM content is not kept
+    /// Same as MODE_1 but RAM content is not kept
     Mode2 = 0x11,
 }
 

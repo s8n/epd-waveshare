@@ -29,9 +29,15 @@ use crate::traits::{InternalWiAdditions, RefreshLut, WaveshareDisplay};
 pub(crate) mod command;
 use self::command::{
     BorderWaveForm, BorderWaveFormFixLevel, BorderWaveFormGs, BorderWaveFormVbd, Command,
-    DataEntryModeDir, DataEntryModeIncr, DeepSleepMode, DisplayUpdateControl2, DriverOutput,
-    GateDrivingVoltage, I32Ext, SourceDrivingVoltage, Vcom,
+    DataEntryModeDir, DataEntryModeIncr, DisplayUpdateControl2, DriverOutput, GateDrivingVoltage,
+    I32Ext, SourceDrivingVoltage, Vcom,
 };
+
+/// `set_deep_sleep_mode` is public, so the mode it takes has to be nameable.
+/// `Normal` in particular is the only way for a board whose RST line is not
+/// wired to power the panel down without losing it: `Mode1`/`Mode2` are left
+/// solely by a hardware reset.
+pub use self::command::DeepSleepMode;
 
 pub(crate) mod constants;
 
@@ -123,6 +129,16 @@ where
             self.wait_until_idle(spi, delay)?;
             self.command(spi, Command::SwReset)?;
             self.wait_until_idle(spi, delay)?;
+
+            // Waveshare's reference driver programs the analog and digital
+            // block controls immediately after the soft reset, which returns
+            // them to their reset defaults. Without them the panel still
+            // renders, but its analog stage is left misconfigured and the
+            // image relaxes toward grey over tens of seconds. Only visible if
+            // you go minutes between full refreshes, which is why the partial
+            // LUT users hit it and nobody else does.
+            self.cmd_with_data(spi, Command::SetAnalogBlockControl, &[0x54])?;
+            self.cmd_with_data(spi, Command::SetDigitalBlockControl, &[0x3B])?;
 
             self.set_driver_output(
                 spi,
