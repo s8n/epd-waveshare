@@ -19,6 +19,14 @@ pub(crate) struct DisplayInterface<SPI, BUSY, DC, RST, DELAY, const SINGLE_BYTE_
     rst: RST,
     /// number of ms the idle loop should sleep on
     delay_us: u32,
+    /// Give up a single busy wait after this much accumulated delay (0: wait
+    /// forever). Only counts time spent in `delay_us` steps, so it has no
+    /// effect with a zero `delay_us`.
+    busy_timeout_us: u32,
+    /// Set when a busy wait gave up. Every further wait returns immediately
+    /// until the flag is taken, so one stuck controller costs one timeout
+    /// rather than one per wait in the command sequence.
+    busy_timed_out: bool,
 }
 
 impl<SPI, BUSY, DC, RST, DELAY, const SINGLE_BYTE_WRITE: bool>
@@ -43,7 +51,40 @@ where
             dc,
             rst,
             delay_us,
+            busy_timeout_us: 0,
+            busy_timed_out: false,
         }
+    }
+
+    /// Bound every busy wait to `timeout_us` of accumulated delay, or wait
+    /// forever with `None` (the default).
+    ///
+    /// A controller that never releases BUSY (a glitched state machine, a
+    /// panel without a wired reset line) otherwise hangs the caller for good.
+    /// A timed out wait does not fail the operation: the driver has no error
+    /// of its own to return, so the command sequence carries on against the
+    /// busy controller, and the caller checks [`Self::take_busy_timed_out`]
+    /// afterwards.
+    pub(crate) fn set_busy_timeout(&mut self, timeout_us: Option<u32>) {
+        self.busy_timeout_us = timeout_us.unwrap_or(0);
+    }
+
+    /// Whether a busy wait timed out since the last call, clearing the flag.
+    pub(crate) fn take_busy_timed_out(&mut self) -> bool {
+        core::mem::take(&mut self.busy_timed_out)
+    }
+
+    /// One busy wait step. Returns false once the wait should stop polling.
+    fn busy_wait_step(&mut self, delay: &mut DELAY, waited_us: &mut u32) -> bool {
+        if self.busy_timeout_us > 0 && *waited_us >= self.busy_timeout_us {
+            self.busy_timed_out = true;
+            return false;
+        }
+        if self.delay_us > 0 {
+            delay.delay_us(self.delay_us);
+            *waited_us = waited_us.saturating_add(self.delay_us);
+        }
+        true
     }
 
     /// Basic function for sending [Commands](Command).
@@ -134,7 +175,14 @@ where
     ///  - FALSE for epd2in9, epd1in54 (for all Display Type A ones?)
     ///
     /// Most likely there was a mistake with the 2in9 busy connection
+    ///
+    /// Gives up after the busy timeout, if one is set (see
+    /// [`Self::set_busy_timeout`]).
     pub(crate) fn wait_until_idle(&mut self, delay: &mut DELAY, is_busy_low: bool) {
+        if self.busy_timed_out {
+            return;
+        }
+        let mut waited_us = 0;
         while self.is_busy(is_busy_low) {
             // This has been removed and added many time :
             // - it is faster to not have it
@@ -142,8 +190,8 @@ where
             // - busy waiting can consume more power that delaying
             // - delay waiting enables task switching on realtime OS
             // -> keep it and leave the decision to the user
-            if self.delay_us > 0 {
-                delay.delay_us(self.delay_us);
+            if !self.busy_wait_step(delay, &mut waited_us) {
+                return;
             }
         }
     }
@@ -156,14 +204,18 @@ where
         is_busy_low: bool,
         status_command: T,
     ) -> Result<(), SPI::Error> {
+        if self.busy_timed_out {
+            return Ok(());
+        }
         self.cmd(spi, status_command)?;
         if self.delay_us > 0 {
             delay.delay_us(self.delay_us);
         }
+        let mut waited_us = self.delay_us;
         while self.is_busy(is_busy_low) {
             self.cmd(spi, status_command)?;
-            if self.delay_us > 0 {
-                delay.delay_us(self.delay_us);
+            if !self.busy_wait_step(delay, &mut waited_us) {
+                return Ok(());
             }
         }
         Ok(())
@@ -204,5 +256,43 @@ where
         //TODO: the upstream libraries always sleep for 200ms here
         // 10ms works fine with just for the 7in5_v2 but this needs to be validated for other devices
         delay.delay_us(200_000);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use embedded_hal_mock::eh1::delay::NoopDelay;
+    use embedded_hal_mock::eh1::digital::{Mock as PinMock, State, Transaction as PinTransaction};
+    use embedded_hal_mock::eh1::spi::Mock as SpiMock;
+
+    type Interface = DisplayInterface<SpiMock<u8>, PinMock, PinMock, PinMock, NoopDelay, false>;
+
+    #[test]
+    fn busy_wait_gives_up_after_timeout() {
+        // busy is active low here; 10ms steps against a 30ms timeout poll
+        // BUSY four times before giving up
+        let busy = PinMock::new(&[
+            PinTransaction::get(State::Low),
+            PinTransaction::get(State::Low),
+            PinTransaction::get(State::Low),
+            PinTransaction::get(State::Low),
+            // the wait after taking the flag polls again
+            PinTransaction::get(State::High),
+        ]);
+        let mut interface: Interface =
+            DisplayInterface::new(busy, PinMock::new(&[]), PinMock::new(&[]), None);
+        interface.set_busy_timeout(Some(30_000));
+
+        interface.wait_until_idle(&mut NoopDelay, true);
+        // waits are skipped (no BUSY reads) until the flag is taken
+        interface.wait_until_idle(&mut NoopDelay, true);
+        assert!(interface.take_busy_timed_out());
+        assert!(!interface.take_busy_timed_out());
+        interface.wait_until_idle(&mut NoopDelay, true);
+
+        interface.busy.done();
+        interface.dc.done();
+        interface.rst.done();
     }
 }

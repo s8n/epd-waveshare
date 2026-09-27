@@ -235,6 +235,11 @@ where
                 .disable_clock(),
         )?;
         self.command(spi, Command::MasterActivation)?;
+        // The power-down sequence runs with BUSY high, and the controller is
+        // not to be sent commands until it drops. Waveshare's reference
+        // drivers skip this wait, but they follow up with a deep sleep that
+        // only a hardware reset leaves anyway.
+        self.wait_until_idle(spi, delay)?;
 
         self.set_sleep_mode(spi, self.sleep_mode)?;
         Ok(())
@@ -424,6 +429,23 @@ where
 
         self.cmd_with_data(spi, Command::WriteRamRed, buffer)?;
         Ok(())
+    }
+
+    /// Bound every wait on the BUSY line to `timeout_us` microseconds, or
+    /// wait forever with `None` (the default).
+    ///
+    /// A timed out wait does not fail the operation; the rest of the command
+    /// sequence is sent to the still-busy controller. Check
+    /// [`Self::take_busy_timeout`] after each operation, and re-initialize the
+    /// controller (or give up on it) when it reports one.
+    pub fn set_busy_timeout(&mut self, timeout_us: Option<u32>) {
+        self.interface.set_busy_timeout(timeout_us);
+    }
+
+    /// Whether a BUSY wait timed out since the last call, clearing the flag.
+    /// Until it is cleared, further waits return without polling BUSY.
+    pub fn take_busy_timeout(&mut self) -> bool {
+        self.interface.take_busy_timed_out()
     }
 
     /// Selects which sleep mode will be used when triggering the deep sleep.
